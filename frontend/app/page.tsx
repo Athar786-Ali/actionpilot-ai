@@ -300,11 +300,6 @@ export default function Home() {
     }
   }, []);
 
-  // Show lock screen if not authenticated
-  if (!isAuthenticated) {
-    return <LockScreen onUnlock={() => setIsAuthenticated(true)} />;
-  }
-
   // ── Auto-scroll logs ──────────────────────────────────────────
   useEffect(() => {
     logsEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -353,6 +348,11 @@ export default function Home() {
       if (pollingRef.current) clearInterval(pollingRef.current);
     };
   }, []);
+
+  // ── Auth gate (MUST be after all hooks) ───────────────────────
+  if (!isAuthenticated) {
+    return <LockScreen onUnlock={() => setIsAuthenticated(true)} />;
+  }
 
   // ── Launch agent ──────────────────────────────────────────────
   const handleLaunch = async () => {
