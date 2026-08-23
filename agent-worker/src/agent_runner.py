@@ -19,9 +19,13 @@ Compatible with browser-use >= 0.13.x
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
+import time
 import traceback
 from typing import Any, TypeVar, overload
+
+import redis
 
 from browser_use.agent.service import Agent
 from browser_use.agent.views import AgentOutput
@@ -259,6 +263,15 @@ async def run_agent(job_id: str, prompt: str) -> dict[str, Any]:
             )
             raise
 
+    # ── Telemetry: Redis connection for live screenshot streaming ──
+    telemetry_channel = f"agent-telemetry:{job_id}"
+    telemetry_redis = redis.Redis(
+        host=settings.redis_host,
+        port=settings.redis_port,
+        password=settings.redis_password or None,
+    )
+    last_frame_time: float = 0.0  # throttle: max 1 frame/sec
+
     # ── Step callback for real-time webhook logging ──────────────
     def _on_step(
         browser_state: BrowserStateSummary,
@@ -266,6 +279,8 @@ async def run_agent(job_id: str, prompt: str) -> dict[str, Any]:
         step_number: int,
     ) -> None:
         """Called by browser-use after every agent step with action details."""
+        nonlocal last_frame_time
+
         try:
             # Log each action from the agent's output
             if agent_output.action:
@@ -309,6 +324,27 @@ async def run_agent(job_id: str, prompt: str) -> dict[str, Any]:
         except Exception as log_err:
             # Never let logging failures crash the agent
             logger.warning("⚠️ Failed to log step via webhook: %s", log_err)
+
+        # ── Telemetry: Capture screenshot & publish to Redis ─────
+        try:
+            now = time.monotonic()
+            if now - last_frame_time < 1.0:
+                return  # Throttle: skip if <1s since last frame
+
+            # browser_state.screenshot is the base64-encoded page screenshot
+            # that browser-use already captures each step for the LLM
+            screenshot_b64 = getattr(browser_state, "screenshot", None)
+            if screenshot_b64:
+                telemetry_redis.publish(telemetry_channel, screenshot_b64)
+                last_frame_time = now
+                logger.debug(
+                    "📸 Telemetry: Published frame for job %s (step %d)",
+                    job_id,
+                    step_number,
+                )
+        except Exception as telem_err:
+            # Never let telemetry failures crash the agent
+            logger.warning("⚠️ Telemetry publish error: %s", telem_err)
 
     # ── Initialize the LLM (Gemini 2.0 Flash — Multi-Key Pool) ──
     llm = GeminiKeyPool(
@@ -384,9 +420,13 @@ async def run_agent(job_id: str, prompt: str) -> dict[str, Any]:
         raise
 
     finally:
-        # Always close the browser session to free resources
+        # Always close the browser session and telemetry connection
         try:
             await browser_session.close()
             logger.info("🧹 Browser session closed for job %s", job_id)
         except Exception as close_err:
             logger.warning("⚠️ Error closing browser session: %s", close_err)
+        try:
+            telemetry_redis.close()
+        except Exception:
+            pass

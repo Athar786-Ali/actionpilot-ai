@@ -12,6 +12,7 @@ const envSchema = z.object({
   REDIS_PASSWORD: z.string().optional().default(''),
   BULLMQ_QUEUE_NAME: z.string().default('actionpilot:jobs'),
   REDIS_HITL_CHANNEL_PREFIX: z.string().default('actionpilot:hitl:'),
+  TELEMETRY_CHANNEL_PREFIX: z.string().default('agent-telemetry:'),
   WEBHOOK_SECRET: z.string().default('your-webhook-secret-key'),
 });
 

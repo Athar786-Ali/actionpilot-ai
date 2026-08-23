@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useEffect, useRef, useCallback } from 'react';
+import Cookies from 'js-cookie';
 import {
   Bot,
   Rocket,
@@ -22,6 +23,8 @@ import {
 } from 'lucide-react';
 import { createJob, getJob, submitOtp } from '@/lib/api';
 import type { Job, AuditLog, JobStatus } from '@/lib/types';
+import LockScreen from './components/LockScreen';
+import LiveFeed from './components/LiveFeed';
 
 // ═══════════════════════════════════════════════════════════════
 // STATUS BADGE COMPONENT
@@ -276,6 +279,21 @@ function HITLModal({
 // ═══════════════════════════════════════════════════════════════
 
 export default function Home() {
+  // ── Auth state (cookie-based master password) ─────────────────
+  const [isAuthenticated, setIsAuthenticated] = useState(false);
+
+  useEffect(() => {
+    // Check for existing auth cookie on mount
+    if (Cookies.get('ap_auth') === '1') {
+      setIsAuthenticated(true);
+    }
+  }, []);
+
+  // Show lock screen if not authenticated
+  if (!isAuthenticated) {
+    return <LockScreen onUnlock={() => setIsAuthenticated(true)} />;
+  }
+
   // ── State ─────────────────────────────────────────────────────
   const [prompt, setPrompt] = useState('');
   const [launching, setLaunching] = useState(false);
@@ -604,6 +622,11 @@ export default function Home() {
                 )}
               </div>
             </div>
+
+            {/* Live Agent Feed (shown while job is running) */}
+            {activeJob && (
+              <LiveFeed jobId={activeJob.id} isActive={isActive ?? false} />
+            )}
 
             {/* Result card (shown on completion) */}
             {activeJob.status === 'COMPLETED' && Boolean(activeJob.resultData) && (() => {
