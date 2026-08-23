@@ -282,6 +282,17 @@ export default function Home() {
   // ── Auth state (cookie-based master password) ─────────────────
   const [isAuthenticated, setIsAuthenticated] = useState(false);
 
+  // ── State ─────────────────────────────────────────────────────
+  const [prompt, setPrompt] = useState('');
+  const [launching, setLaunching] = useState(false);
+  const [activeJob, setActiveJob] = useState<Job | null>(null);
+  const [logs, setLogs] = useState<AuditLog[]>([]);
+  const [showHITL, setShowHITL] = useState(false);
+  const [error, setError] = useState('');
+
+  const logsEndRef = useRef<HTMLDivElement>(null);
+  const pollingRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
   useEffect(() => {
     // Check for existing auth cookie on mount
     if (Cookies.get('ap_auth') === '1') {
@@ -293,17 +304,6 @@ export default function Home() {
   if (!isAuthenticated) {
     return <LockScreen onUnlock={() => setIsAuthenticated(true)} />;
   }
-
-  // ── State ─────────────────────────────────────────────────────
-  const [prompt, setPrompt] = useState('');
-  const [launching, setLaunching] = useState(false);
-  const [activeJob, setActiveJob] = useState<Job | null>(null);
-  const [logs, setLogs] = useState<AuditLog[]>([]);
-  const [showHITL, setShowHITL] = useState(false);
-  const [error, setError] = useState('');
-
-  const logsEndRef = useRef<HTMLDivElement>(null);
-  const pollingRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   // ── Auto-scroll logs ──────────────────────────────────────────
   useEffect(() => {
