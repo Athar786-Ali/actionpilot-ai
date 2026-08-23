@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { prisma } from '../config/prisma';
 import { env } from '../config/env';
 import type { WebhookLogPayload, ApiResponse } from '../types';
-import { JobStatus } from '@prisma/client';
+import { JobStatus, Prisma } from '@prisma/client';
 
 // ── Validation ──────────────────────────────────────────────────
 const webhookLogSchema = z.object({
@@ -50,9 +50,9 @@ export async function receiveAgentLog(
 
     // Update job status if provided by the worker
     if (status) {
-      const updateData: { status: JobStatus; resultData?: unknown } = { status };
+      const updateData: { status: JobStatus; resultData?: Prisma.InputJsonValue } = { status };
       if (resultData !== undefined) {
-        updateData.resultData = resultData as object;
+        updateData.resultData = resultData as Prisma.InputJsonValue;
       }
       await prisma.job.update({
         where: { id: jobId },
