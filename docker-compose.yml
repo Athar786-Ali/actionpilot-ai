@@ -1,0 +1,106 @@
+# ═══════════════════════════════════════════════════════════════
+# ActionPilot AI — Local Docker Compose
+# ═══════════════════════════════════════════════════════════════
+# Spins up the full production-like stack:
+#   api      → Node.js API Gateway (Express + Socket.io)
+#   worker   → Python Agent Worker (browser-use + Playwright)
+#   redis    → Redis 7 (BullMQ queue + HITL Pub/Sub + Telemetry)
+#   db       → PostgreSQL 15 (Jobs + AuditLogs)
+#
+# Usage:
+#   docker compose up --build         (start all services)
+#   docker compose up --build -d      (detached mode)
+#   docker compose down -v            (stop + remove volumes)
+# ═══════════════════════════════════════════════════════════════
+
+services:
+  # ── PostgreSQL Database ────────────────────────────────────────
+  db:
+    image: postgres:15-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: actionpilot
+    ports:
+      - "5433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Redis ──────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Node.js API Gateway ────────────────────────────────────────
+  api:
+    build:
+      context: ./api-backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "3001:3001"
+    environment:
+      PORT: "3001"
+      NODE_ENV: production
+      DATABASE_URL: "postgresql://postgres:postgres@db:5432/actionpilot?schema=public"
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ""
+      BULLMQ_QUEUE_NAME: actionpilot_jobs
+      REDIS_HITL_CHANNEL_PREFIX: "actionpilot:hitl:"
+      TELEMETRY_CHANNEL_PREFIX: "agent-telemetry:"
+      WEBHOOK_SECRET: "docker-webhook-secret-2026"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    # Run Prisma migrations, then start the server
+    command: >
+      sh -c "npx prisma migrate deploy && node dist/index.js"
+
+  # ── Python Agent Worker ────────────────────────────────────────
+  worker:
+    build:
+      context: ./agent-worker
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ""
+      GEMINI_API_KEY_1: "${GEMINI_API_KEY_1:-}"
+      GEMINI_API_KEY_2: "${GEMINI_API_KEY_2:-}"
+      GEMINI_API_KEY_3: "${GEMINI_API_KEY_3:-}"
+      GEMINI_API_KEY_4: "${GEMINI_API_KEY_4:-}"
+      GEMINI_API_KEY_5: "${GEMINI_API_KEY_5:-}"
+      WEBHOOK_URL: "http://api:3001/api/webhooks/logs"
+      WEBHOOK_SECRET: "docker-webhook-secret-2026"
+      BULLMQ_QUEUE_NAME: actionpilot_jobs
+      REDIS_HITL_CHANNEL_PREFIX: "actionpilot:hitl:"
+      HITL_TIMEOUT_SECONDS: "300"
+      BROWSER_HEADLESS: "true"
+    depends_on:
+      api:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  redisdata:
