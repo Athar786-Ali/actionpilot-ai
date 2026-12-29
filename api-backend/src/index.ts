@@ -5,16 +5,44 @@ import helmet from 'helmet';
 import morgan from 'morgan';
 import { Server as SocketIOServer } from 'socket.io';
 import { env } from './config/env';
-import { redisConnection, redisSubscriber } from './config/redis';
+import { redisConnection, redisPublisher, redisSubscriber } from './config/redis';
 import { errorHandler } from './middleware/errorHandler';
 import jobRoutes from './routes/jobRoutes';
 import webhookRoutes from './routes/webhookRoutes';
 
 const app = express();
 
+// ── CORS Configuration (Express + Socket.IO) ────────────────────
+const allowedOrigins = env.FRONTEND_URL.split(',')
+  .map((origin) => origin.trim().replace(/\/+$/, ''))
+  .filter(Boolean);
+
+const corsOriginValidator = (
+  origin: string | undefined,
+  callback: (err: Error | null, allow?: boolean) => void
+): void => {
+  // Allow non-browser requests (healthchecks, curl, Python worker webhooks)
+  if (!origin) {
+    callback(null, true);
+    return;
+  }
+  const normalized = origin.replace(/\/+$/, '');
+  if (allowedOrigins.includes(normalized) || allowedOrigins.includes('*')) {
+    callback(null, true);
+    return;
+  }
+  callback(new Error(`CORS origin not allowed: ${origin}`));
+};
+
 // ── Global Middleware ───────────────────────────────────────────
 app.use(helmet());
-app.use(cors());
+app.use(
+  cors({
+    origin: corsOriginValidator,
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    credentials: true,
+  })
+);
 app.use(express.json({ limit: '10mb' }));
 app.use(morgan(env.NODE_ENV === 'production' ? 'combined' : 'dev'));
 
@@ -39,8 +67,9 @@ const httpServer = createServer(app);
 
 const io = new SocketIOServer(httpServer, {
   cors: {
-    origin: '*', // Allow Next.js dev server
+    origin: corsOriginValidator,
     methods: ['GET', 'POST'],
+    credentials: true,
   },
 });
 
@@ -123,12 +152,13 @@ async function bootstrap(): Promise<void> {
     await redisConnection.ping();
     console.log('✅ Redis ping successful');
 
-    httpServer.listen(env.PORT, () => {
+    httpServer.listen(env.PORT, '0.0.0.0', () => {
       console.log(`
   ╔══════════════════════════════════════════════╗
   ║   🤖 ActionPilot AI — API Gateway           ║
-  ║   🌐 http://localhost:${env.PORT}                ║
+  ║   🌐 http://0.0.0.0:${env.PORT}                  ║
   ║   📋 Environment: ${env.NODE_ENV.padEnd(22)}║
+  ║   🌍 CORS: ${allowedOrigins.join(', ').slice(0, 29).padEnd(29)}║
   ║   📡 Socket.io: Telemetry enabled           ║
   ╚══════════════════════════════════════════════╝
       `);
@@ -148,6 +178,7 @@ signals.forEach((signal) => {
     console.log(`\n📴 Received ${signal}, shutting down gracefully...`);
     io.close();
     await redisSubscriber.quit();
+    await redisPublisher.quit();
     await redisConnection.quit();
     process.exit(0);
   });

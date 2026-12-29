@@ -38,7 +38,7 @@ from browser_use.llm.messages import BaseMessage
 from browser_use.tools.service import Tools
 from browser_use.llm.views import ChatInvokeCompletion
 
-from .config import settings
+from .config import mask_secret_url, settings
 from .hitl_handler import HITLTimeoutError, wait_for_human_input
 from .webhook_client import WebhookClient
 
@@ -263,13 +263,9 @@ async def run_agent(job_id: str, prompt: str) -> dict[str, Any]:
             )
             raise
 
-    # ── Telemetry: Redis connection for live screenshot streaming ──
+    # ── Telemetry: Redis connection for live screenshot streaming (supports redis:// & rediss://) ──
     telemetry_channel = f"agent-telemetry:{job_id}"
-    telemetry_redis = redis.Redis(
-        host=settings.redis_host,
-        port=settings.redis_port,
-        password=settings.redis_password or None,
-    )
+    telemetry_redis = redis.Redis.from_url(settings.redis_url)
     last_frame_time: float = 0.0  # throttle: max 1 frame/sec
 
     # ── Step callback for real-time webhook logging ──────────────
@@ -346,44 +342,65 @@ async def run_agent(job_id: str, prompt: str) -> dict[str, Any]:
             # Never let telemetry failures crash the agent
             logger.warning("⚠️ Telemetry publish error: %s", telem_err)
 
-    # ── Initialize the LLM (Gemini 2.0 Flash — Multi-Key Pool) ──
-    llm = GeminiKeyPool(
-        api_keys=settings.gemini_api_keys,
-        model="gemini-3.6-flash",
-        temperature=0.1,
-        max_output_tokens=8192,
-    )
-
-    # ── Configure browser profile ────────────────────────────────
-    browser_profile = BrowserProfile(
-        headless=settings.browser_headless,
-    )
-
-    # ── Create browser session ───────────────────────────────────
-    browser_session = BrowserSession(
-        browser_profile=browser_profile,
-    )
-
-    # ── Build the Agent ──────────────────────────────────────────
-    agent = Agent(
-        task=prompt,
-        llm=llm,
-        browser_session=browser_session,
-        controller=controller,
-        register_new_step_callback=_on_step,
-        max_actions_per_step=5,
-        use_vision=True,
-    )
-
-    # ── Execute the Agent ────────────────────────────────────────
-    logger.info("▶️  Starting agent for job %s with prompt: %s", job_id, prompt[:100])
-    webhook.send_agent_action(
-        job_id=job_id,
-        action_type="AGENT_INITIALIZED",
-        description=f"Agent initialized with prompt: {prompt[:200]}",
-    )
-
+    # ── Execute the Agent (guarantee full cleanup on exit/failure) ──
+    browser_session: BrowserSession | None = None
     try:
+        # ── Initialize the LLM (Gemini Multi-Key Pool) ───────────
+        llm = GeminiKeyPool(
+            api_keys=settings.gemini_api_keys,
+            model="gemini-3.6-flash",
+            temperature=0.1,
+            max_output_tokens=8192,
+        )
+
+        # ── Configure browser profile & session ──────────────────
+        # Use remote Chromium over CDP (e.g. Browserless.io) when
+        # BROWSER_WS_ENDPOINT is configured; otherwise launch locally.
+        if settings.browser_ws_endpoint:
+            logger.info(
+                "🌐 Connecting to remote Chromium via CDP: %s",
+                mask_secret_url(settings.browser_ws_endpoint),
+            )
+            browser_profile = BrowserProfile(
+                cdp_url=settings.browser_ws_endpoint,
+                is_local=False,
+                headless=settings.browser_headless,
+                keep_alive=False,
+                enable_default_extensions=False,
+            )
+        else:
+            logger.info(
+                "🖥️  Launching local Chromium browser (headless=%s)",
+                settings.browser_headless,
+            )
+            browser_profile = BrowserProfile(
+                headless=settings.browser_headless,
+                is_local=True,
+                keep_alive=False,
+            )
+
+        browser_session = BrowserSession(
+            browser_profile=browser_profile,
+        )
+
+        # ── Build the Agent ──────────────────────────────────────
+        agent = Agent(
+            task=prompt,
+            llm=llm,
+            browser_session=browser_session,
+            controller=controller,
+            register_new_step_callback=_on_step,
+            max_actions_per_step=5,
+            use_vision=True,
+        )
+
+        logger.info("▶️  Starting agent for job %s with prompt: %s", job_id, prompt[:100])
+        webhook.send_agent_action(
+            job_id=job_id,
+            action_type="AGENT_INITIALIZED",
+            description=f"Agent initialized with prompt: {prompt[:200]}",
+        )
+
         result = await agent.run()
 
         # ── Extract result data from AgentHistoryList ────────────
@@ -420,12 +437,21 @@ async def run_agent(job_id: str, prompt: str) -> dict[str, Any]:
         raise
 
     finally:
-        # Always close the browser session and telemetry connection
-        try:
-            await browser_session.close()
-            logger.info("🧹 Browser session closed for job %s", job_id)
-        except Exception as close_err:
-            logger.warning("⚠️ Error closing browser session: %s", close_err)
+        # Strictly disconnect/close browser session so remote Browserless
+        # sessions never leak or consume free-tier quota.
+        if browser_session is not None:
+            try:
+                await browser_session.kill()
+                logger.info("🧹 Browser session closed for job %s", job_id)
+            except Exception as close_err:
+                logger.warning("⚠️ Error closing browser session: %s", close_err)
+            # Safety net if the event bus was already stopped before kill()
+            if getattr(browser_session, "_cdp_client_root", None) is not None:
+                try:
+                    await browser_session.reset()
+                    logger.info("🧹 CDP client reset completed for job %s", job_id)
+                except Exception as reset_err:
+                    logger.warning("⚠️ Error resetting CDP client: %s", reset_err)
         try:
             telemetry_redis.close()
         except Exception:

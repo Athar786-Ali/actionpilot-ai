@@ -63,11 +63,9 @@ def wait_for_human_input(
         effective_timeout,
     )
 
-    # ── Create a dedicated Redis connection for Pub/Sub ──────────
-    subscriber = redis.Redis(
-        host=settings.redis_host,
-        port=settings.redis_port,
-        password=settings.redis_password or None,
+    # ── Create a dedicated Redis connection for Pub/Sub (supports redis:// & rediss://) ──
+    subscriber = redis.Redis.from_url(
+        settings.redis_url,
         decode_responses=True,
     )
 
@@ -106,17 +104,24 @@ def wait_for_human_input(
             logger.error("❌ HITL: Listener error: %s", exc)
 
     # ── Run listener in a background thread with timeout ─────────
-    listener_thread = threading.Thread(target=_listen, daemon=True)
-    listener_thread.start()
-    listener_thread.join(timeout=effective_timeout)
-
-    # ── Cleanup ──────────────────────────────────────────────────
     try:
-        pubsub.unsubscribe(channel)
-        pubsub.close()
-        subscriber.close()
-    except Exception as cleanup_err:
-        logger.warning("⚠️ HITL: Cleanup error: %s", cleanup_err)
+        listener_thread = threading.Thread(target=_listen, daemon=True)
+        listener_thread.start()
+        listener_thread.join(timeout=effective_timeout)
+    finally:
+        # ── Cleanup ──────────────────────────────────────────────
+        try:
+            pubsub.unsubscribe(channel)
+        except Exception as cleanup_err:
+            logger.warning("⚠️ HITL: Unsubscribe error: %s", cleanup_err)
+        try:
+            pubsub.close()
+        except Exception as cleanup_err:
+            logger.warning("⚠️ HITL: PubSub close error: %s", cleanup_err)
+        try:
+            subscriber.close()
+        except Exception as cleanup_err:
+            logger.warning("⚠️ HITL: Redis close error: %s", cleanup_err)
 
     # ── Evaluate result ──────────────────────────────────────────
     if error is not None:

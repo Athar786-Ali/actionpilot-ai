@@ -28,7 +28,9 @@ export default function LiveFeed({ jobId, isActive }: LiveFeedProps) {
     if (!jobId) return;
 
     // Connect to the Socket.io server on the backend
-    const socket = io('http://localhost:3001', {
+    const backendUrl =
+      process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001';
+    const socket = io(backendUrl, {
       transports: ['websocket', 'polling'],
       reconnection: true,
       reconnectionAttempts: 10,

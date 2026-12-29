@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from dotenv import load_dotenv
 from pydantic import Field, field_validator
@@ -19,15 +20,41 @@ _env_path = Path(__file__).resolve().parent.parent / ".env"
 load_dotenv(dotenv_path=_env_path)
 
 
+def mask_secret_url(url: str) -> str:
+    """Redact passwords and query tokens from URLs before logging."""
+    if not url:
+        return ""
+    try:
+        parsed = urlparse(url)
+        netloc = parsed.netloc
+        if parsed.password:
+            user = parsed.username or ""
+            host = parsed.hostname or ""
+            port = f":{parsed.port}" if parsed.port else ""
+            netloc = f"{user}:***@{host}{port}"
+        query = parsed.query
+        if query:
+            params = [
+                (k, "***" if k.lower() in ("token", "api_key", "apikey", "key", "password") else v)
+                for k, v in parse_qsl(query, keep_blank_values=True)
+            ]
+            query = urlencode(params)
+        return urlunparse((parsed.scheme, netloc, parsed.path, parsed.params, query, parsed.fragment))
+    except Exception:
+        return "***"
+
+
 class Settings(BaseSettings):
     """Validated configuration for the Agent Worker."""
 
-    # ── Redis ────────────────────────────────────────────────────
+    # ── Redis (prefer single REDIS_URL; host/port kept for local dev) ──
+    redis_url_override: str = Field(default="", alias="REDIS_URL")
     redis_host: str = Field(default="localhost", alias="REDIS_HOST")
     redis_port: int = Field(default=6379, alias="REDIS_PORT")
     redis_password: str = Field(default="", alias="REDIS_PASSWORD")
 
-    # ── Gemini API Keys (up to 5 for multi-key rotation) ────────
+    # ── Gemini API Keys (GEMINI_API_KEY or up to 5 keys for rotation) ──
+    gemini_api_key: str = Field(default="", alias="GEMINI_API_KEY")
     gemini_api_key_1: str = Field(default="", alias="GEMINI_API_KEY_1")
     gemini_api_key_2: str = Field(default="", alias="GEMINI_API_KEY_2")
     gemini_api_key_3: str = Field(default="", alias="GEMINI_API_KEY_3")
@@ -46,7 +73,7 @@ class Settings(BaseSettings):
 
     # ── BullMQ ───────────────────────────────────────────────────
     bullmq_queue_name: str = Field(
-        default="actionpilot:jobs",
+        default="actionpilot_jobs",
         alias="BULLMQ_QUEUE_NAME",
     )
 
@@ -58,36 +85,50 @@ class Settings(BaseSettings):
     hitl_timeout_seconds: int = Field(default=300, alias="HITL_TIMEOUT_SECONDS")
 
     # ── Browser ──────────────────────────────────────────────────
+    browser_ws_endpoint: str = Field(default="", alias="BROWSER_WS_ENDPOINT")
     browser_headless: bool = Field(default=True, alias="BROWSER_HEADLESS")
 
     @property
     def gemini_api_keys(self) -> list[str]:
-        """Return a list of all non-empty Gemini API keys."""
+        """Return a deduplicated list of all non-empty Gemini API keys."""
         all_keys = [
             self.gemini_api_key_1,
             self.gemini_api_key_2,
             self.gemini_api_key_3,
             self.gemini_api_key_4,
             self.gemini_api_key_5,
+            self.gemini_api_key,
         ]
-        return [k for k in all_keys if k and not k.startswith("your-")]
+        seen: set[str] = set()
+        result: list[str] = []
+        for raw_key in all_keys:
+            key = raw_key.strip()
+            if key and not key.startswith("your-") and key not in seen:
+                seen.add(key)
+                result.append(key)
+        return result
 
     @field_validator(
+        "gemini_api_key",
         "gemini_api_key_1",
         "gemini_api_key_2",
         "gemini_api_key_3",
         "gemini_api_key_4",
         "gemini_api_key_5",
+        "redis_url_override",
+        "browser_ws_endpoint",
         mode="before",
     )
     @classmethod
-    def _normalize_empty_keys(cls, v: str | None) -> str:
-        """Allow empty keys (only key_1 needs to be set)."""
-        return v or ""
+    def _normalize_empty_strings(cls, v: str | None) -> str:
+        """Normalize None/whitespace-only optional env vars to empty string."""
+        return (v or "").strip()
 
     @property
     def redis_url(self) -> str:
-        """Construct a full Redis URL for clients that accept it."""
+        """Return REDIS_URL if provided, otherwise build from host/port/password."""
+        if self.redis_url_override:
+            return self.redis_url_override
         auth = f":{self.redis_password}@" if self.redis_password else ""
         return f"redis://{auth}{self.redis_host}:{self.redis_port}/0"
 
@@ -104,9 +145,12 @@ settings = Settings()  # type: ignore[call-arg]
 # ── Validate at least one key is present ─────────────────────────
 if not settings.gemini_api_keys:
     raise ValueError(
-        "At least GEMINI_API_KEY_1 must be set to a valid API key. "
+        "At least GEMINI_API_KEY or GEMINI_API_KEY_1 must be set to a valid API key. "
         "Get one at https://aistudio.google.com/apikey"
     )
+
+if not settings.redis_url.startswith(("redis://", "rediss://")):
+    raise ValueError("REDIS_URL must start with redis:// or rediss://")
 
 # ── Logging Setup ────────────────────────────────────────────────
 logging.basicConfig(
@@ -117,8 +161,18 @@ logging.basicConfig(
 
 logger = logging.getLogger("actionpilot.worker")
 logger.info("✅ Configuration loaded successfully")
-logger.info("   Redis: %s:%d", settings.redis_host, settings.redis_port)
+logger.info("   Redis: %s", mask_secret_url(settings.redis_url))
 logger.info("   Webhook: %s", settings.webhook_url)
 logger.info("   Queue: %s", settings.bullmq_queue_name)
-logger.info("   Headless: %s", settings.browser_headless)
+if settings.browser_ws_endpoint:
+    logger.info("   Browser: remote CDP (%s)", mask_secret_url(settings.browser_ws_endpoint))
+else:
+    logger.info("   Browser: local Chromium (headless=%s)", settings.browser_headless)
 logger.info("   Gemini API keys loaded: %d", len(settings.gemini_api_keys))
+
+if settings.browser_ws_endpoint and ("localhost" in settings.webhook_url or "127.0.0.1" in settings.webhook_url):
+    logger.warning(
+        "⚠️ WEBHOOK_URL points to localhost (%s) while BROWSER_WS_ENDPOINT is set. "
+        "Set WEBHOOK_URL to your deployed API gateway URL in production.",
+        settings.webhook_url,
+    )

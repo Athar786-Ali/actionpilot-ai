@@ -57,10 +57,9 @@ services:
     environment:
       PORT: "3001"
       NODE_ENV: production
+      FRONTEND_URL: "http://localhost:3000"
       DATABASE_URL: "postgresql://postgres:postgres@db:5432/actionpilot?schema=public"
-      REDIS_HOST: redis
-      REDIS_PORT: "6379"
-      REDIS_PASSWORD: ""
+      REDIS_URL: "redis://redis:6379"
       BULLMQ_QUEUE_NAME: actionpilot_jobs
       REDIS_HITL_CHANNEL_PREFIX: "actionpilot:hitl:"
       TELEMETRY_CHANNEL_PREFIX: "agent-telemetry:"
@@ -81,9 +80,9 @@ services:
       dockerfile: Dockerfile
     restart: unless-stopped
     environment:
-      REDIS_HOST: redis
-      REDIS_PORT: "6379"
-      REDIS_PASSWORD: ""
+      REDIS_URL: "redis://redis:6379"
+      BROWSER_WS_ENDPOINT: "${BROWSER_WS_ENDPOINT:-}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
       GEMINI_API_KEY_1: "${GEMINI_API_KEY_1:-}"
       GEMINI_API_KEY_2: "${GEMINI_API_KEY_2:-}"
       GEMINI_API_KEY_3: "${GEMINI_API_KEY_3:-}"

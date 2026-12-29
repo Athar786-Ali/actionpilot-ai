@@ -21,7 +21,7 @@ from typing import Any
 from bullmq import Worker
 
 from .agent_runner import run_agent
-from .config import settings
+from .config import mask_secret_url, settings
 from .webhook_client import WebhookClient
 
 logger = logging.getLogger("actionpilot.main")
@@ -96,32 +96,26 @@ async def start_worker() -> None:
     The worker connects to Redis and continuously polls the
     `actionpilot:jobs` queue for new jobs to process.
     """
+    browser_mode = "Remote CDP" if settings.browser_ws_endpoint else "Local Chromium"
     logger.info(
         "\n"
         "  ╔══════════════════════════════════════════════╗\n"
         "  ║   🤖 ActionPilot AI — Agent Worker           ║\n"
         "  ║   📡 Queue: %-30s  ║\n"
-        "  ║   🔗 Redis: %s:%-23d  ║\n"
+        "  ║   🔗 Redis: %-30s  ║\n"
+        "  ║   🌐 Browser: %-28s  ║\n"
         "  ╚══════════════════════════════════════════════╝\n",
         settings.bullmq_queue_name,
-        settings.redis_host,
-        settings.redis_port,
+        mask_secret_url(settings.redis_url)[:30],
+        browser_mode,
     )
 
-    # ── Build Redis connection options ───────────────────────────
-    redis_opts: dict[str, Any] = {
-        "host": settings.redis_host,
-        "port": settings.redis_port,
-    }
-    if settings.redis_password:
-        redis_opts["password"] = settings.redis_password
-
-    # ── Create the BullMQ Worker ─────────────────────────────────
+    # ── Create the BullMQ Worker using REDIS_URL (supports redis:// & rediss://) ──
     worker = Worker(
         name=settings.bullmq_queue_name,
         processor=process_job,
         opts={
-            "connection": redis_opts,
+            "connection": settings.redis_url,
             "concurrency": 1,  # Process one browser session at a time
             "autorun": True,
         },
