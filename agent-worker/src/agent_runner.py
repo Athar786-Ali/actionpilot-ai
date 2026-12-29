@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import os
 import time
 import traceback
 from typing import Any, TypeVar, overload
@@ -51,53 +52,87 @@ T = TypeVar("T")
 # GEMINI MULTI-KEY FAILOVER POOL
 # ═══════════════════════════════════════════════════════════════════
 
+DEFAULT_GEMINI_MODELS: tuple[str, ...] = (
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-flash-lite-latest",
+    "gemini-flash-latest",
+    "gemini-3.6-flash",
+)
+
+
+def _resolve_model_list(primary_model: str | None = None) -> list[str]:
+    """Build a deduplicated Gemini model fallback chain."""
+    env_model = os.environ.get("GEMINI_MODEL", "").strip()
+    candidates = [
+        *([] if not env_model else [env_model]),
+        *([] if not primary_model else [primary_model]),
+        *DEFAULT_GEMINI_MODELS,
+    ]
+    seen: set[str] = set()
+    models: list[str] = []
+    for m in candidates:
+        if m and m not in seen:
+            seen.add(m)
+            models.append(m)
+    return models
+
+
 class GeminiKeyPool:
     """
-    A pool of Gemini API keys that automatically rotates on rate-limit
-    errors.  Implements the browser-use ``BaseChatModel`` protocol so it
-    can be passed directly to ``Agent(llm=...)``.
+    A pool of (model, API key) pairs that automatically fails over on
+    rate-limit (429), high-demand (503), timeout, server (5xx), or
+    unavailable-model (404) errors.
 
-    Flow on each ``ainvoke`` call:
-      1. Try the current ChatGoogle client.
-      2. ChatGoogle internally retries 429s up to ``max_retries`` times.
-      3. If it *still* fails with a rate-limit status, we catch the error,
-         rotate to the next key, and retry — up to ``len(keys)`` times.
-      4. If ALL keys are exhausted, re-raise the last error.
+    Implements the browser-use ``BaseChatModel`` protocol so it can be
+    passed directly to ``Agent(llm=...)``.
     """
 
     def __init__(
         self,
         api_keys: list[str],
-        model: str = "gemini-3.6-flash",
+        model: str | None = None,
+        models: list[str] | None = None,
         temperature: float = 0.1,
         max_output_tokens: int = 8192,
+        per_call_timeout: float = 25.0,
     ) -> None:
         if not api_keys:
             raise ValueError("GeminiKeyPool requires at least one API key")
 
-        self.model: str = model
+        self._models = models or _resolve_model_list(model)
+        self.model: str = self._models[0]
         self._keys = api_keys
         self._current_idx = 0
         self._temperature = temperature
         self._max_output_tokens = max_output_tokens
+        self._per_call_timeout = per_call_timeout
 
-        # Pre-build a ChatGoogle instance per key
-        self._clients: list[ChatGoogle] = [
-            ChatGoogle(
-                model=model,
-                api_key=key,
-                temperature=temperature,
-                max_output_tokens=max_output_tokens,
-                # ChatGoogle's own internal retry (5 attempts per key)
-                max_retries=5,
+        # Build (model, key_label, ChatGoogle) ordered so each model is tried
+        # before moving to the next fallback model (fast failover: max_retries=1).
+        self._clients: list[tuple[str, int, ChatGoogle]] = [
+            (
+                m,
+                key_idx + 1,
+                ChatGoogle(
+                    model=m,
+                    api_key=key,
+                    temperature=temperature,
+                    max_output_tokens=max_output_tokens,
+                    max_retries=1,
+                    retry_base_delay=0.5,
+                    retry_max_delay=2.0,
+                ),
             )
-            for key in api_keys
+            for m in self._models
+            for key_idx, key in enumerate(api_keys)
         ]
 
         logger.info(
-            "🔑 GeminiKeyPool initialised with %d key(s), model=%s",
+            "🔑 GeminiKeyPool initialised with %d key(s) × %d model(s): %s",
             len(api_keys),
-            model,
+            len(self._models),
+            ", ".join(self._models),
         )
 
     # ── BaseChatModel protocol attributes ────────────────────────
@@ -107,42 +142,67 @@ class GeminiKeyPool:
 
     @property
     def name(self) -> str:
-        return f"gemini-key-pool-{len(self._keys)}x"
+        active_model = self._clients[self._current_idx][0]
+        return f"gemini-pool-{active_model}"
 
     @property
     def model_name(self) -> str:
-        return self.model
+        return self._clients[self._current_idx][0]
 
-    # ── Key rotation helpers ─────────────────────────────────────
-    @property
-    def _current_key_label(self) -> str:
-        return f"Key {self._current_idx + 1}/{len(self._keys)}"
-
+    # ── Failover helpers ─────────────────────────────────────────
     def _rotate(self) -> None:
-        """Advance to the next API key in the pool."""
-        prev = self._current_idx + 1
-        self._current_idx = (self._current_idx + 1) % len(self._keys)
+        """Advance to the next (model, key) pair in the pool."""
+        prev_model, prev_key, _ = self._clients[self._current_idx]
+        self._current_idx = (self._current_idx + 1) % len(self._clients)
+        next_model, next_key, _ = self._clients[self._current_idx]
+        self.model = next_model
         logger.warning(
-            "🔄 Rate limit hit on Key %d — switching to Key %d",
-            prev,
-            self._current_idx + 1,
+            "🔄 Switching Gemini client: %s (Key %d) → %s (Key %d)",
+            prev_model,
+            prev_key,
+            next_model,
+            next_key,
         )
 
     @staticmethod
-    def _is_rate_limit(err: Exception) -> bool:
-        """Check whether an exception is a rate-limit / quota error."""
-        if isinstance(err, ModelRateLimitError):
+    def _is_retryable(err: Exception) -> bool:
+        """Check whether an error should trigger key/model failover."""
+        if isinstance(err, (ModelRateLimitError, asyncio.TimeoutError, TimeoutError)):
             return True
-        if isinstance(err, ModelProviderError) and err.status_code == 429:
+        if isinstance(err, ModelProviderError) and err.status_code in (
+            404,
+            429,
+            500,
+            502,
+            503,
+            504,
+        ):
             return True
-        # Catch google-genai's own ClientError / ResourceExhausted
         err_str = str(err).lower()
         return any(
             kw in err_str
-            for kw in ("429", "resource exhausted", "rate limit", "quota")
+            for kw in (
+                "429",
+                "503",
+                "500",
+                "502",
+                "504",
+                "404",
+                "resource exhausted",
+                "rate limit",
+                "quota",
+                "unavailable",
+                "high demand",
+                "overloaded",
+                "deadline exceeded",
+                "timed out",
+                "timeout",
+                "not found",
+                "internal",
+            )
         )
 
-    # ── Core ainvoke with failover ───────────────────────────────
+    # ── Core ainvoke with multi-model + multi-key failover ───────
     @overload
     async def ainvoke(
         self,
@@ -166,32 +226,37 @@ class GeminiKeyPool:
         **kwargs: Any,
     ) -> ChatInvokeCompletion[T] | ChatInvokeCompletion[str]:
         """
-        Call Gemini with automatic key rotation on rate-limit errors.
-
-        Each key gets ChatGoogle's full internal retry budget (5 retries
-        with exponential backoff).  Only when ALL retries on a key fail
-        with 429 do we rotate to the next key.
+        Call Gemini with automatic failover across models and API keys.
+        Each attempt is capped by ``per_call_timeout`` so a stalled or
+        overloaded model never hangs the whole step.
         """
         last_error: Exception | None = None
         attempts = len(self._clients)
 
         for attempt in range(attempts):
-            client = self._clients[self._current_idx]
+            active_model, key_num, client = self._clients[self._current_idx]
             try:
-                return await client.ainvoke(messages, output_format, **kwargs)
+                return await asyncio.wait_for(
+                    client.ainvoke(messages, output_format, **kwargs),
+                    timeout=self._per_call_timeout,
+                )
 
             except Exception as err:
-                if self._is_rate_limit(err) and attempt < attempts - 1:
+                if self._is_retryable(err) and attempt < attempts - 1:
                     last_error = err
+                    logger.warning(
+                        "⚠️ Gemini %s (Key %d) failed (%s: %s) — failing over",
+                        active_model,
+                        key_num,
+                        type(err).__name__,
+                        str(err)[:160],
+                    )
                     self._rotate()
-                    # Brief cooldown before hitting the next key
-                    await asyncio.sleep(1.0)
+                    await asyncio.sleep(0.3)
                     continue
-                # Not a rate limit OR all keys exhausted → propagate
                 raise
 
-        # Should never reach here, but just in case
-        raise last_error or RuntimeError("GeminiKeyPool: all keys exhausted")
+        raise last_error or RuntimeError("GeminiKeyPool: all models/keys exhausted")
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -266,7 +331,7 @@ async def run_agent(job_id: str, prompt: str) -> dict[str, Any]:
     # ── Telemetry: Redis connection for live screenshot streaming (supports redis:// & rediss://) ──
     telemetry_channel = f"agent-telemetry:{job_id}"
     telemetry_redis = redis.Redis.from_url(settings.redis_url)
-    last_frame_time: float = 0.0  # throttle: max 1 frame/sec
+    last_frame_time: float = -10.0  # ensure very first frame is never throttled
 
     # ── Step callback for real-time webhook logging ──────────────
     def _on_step(
@@ -344,13 +409,47 @@ async def run_agent(job_id: str, prompt: str) -> dict[str, Any]:
 
     # ── Execute the Agent (guarantee full cleanup on exit/failure) ──
     browser_session: BrowserSession | None = None
+    screenshot_task: asyncio.Task[None] | None = None
+    stop_stream = asyncio.Event()
+
+    async def _stream_screenshots() -> None:
+        """Continuously publish remote browser frames so Live Feed works even while LLM retries."""
+        nonlocal last_frame_time
+        while not stop_stream.is_set():
+            try:
+                if (
+                    browser_session is not None
+                    and getattr(browser_session, "_cdp_client_root", None) is not None
+                    and getattr(browser_session, "agent_focus_target_id", None) is not None
+                ):
+                    raw_jpeg = await asyncio.wait_for(
+                        browser_session.take_screenshot(format="jpeg", quality=55),
+                        timeout=8.0,
+                    )
+                    if raw_jpeg:
+                        data_uri = (
+                            "data:image/jpeg;base64,"
+                            + base64.b64encode(raw_jpeg).decode("ascii")
+                        )
+                        telemetry_redis.publish(telemetry_channel, data_uri)
+                        last_frame_time = time.monotonic()
+            except asyncio.CancelledError:
+                break
+            except Exception as stream_err:
+                logger.debug("📸 Background screenshot skipped: %s", stream_err)
+
+            try:
+                await asyncio.wait_for(stop_stream.wait(), timeout=2.5)
+            except asyncio.TimeoutError:
+                continue
+
     try:
-        # ── Initialize the LLM (Gemini Multi-Key Pool) ───────────
+        # ── Initialize the LLM (Gemini Multi-Model + Multi-Key Pool) ──
         llm = GeminiKeyPool(
             api_keys=settings.gemini_api_keys,
-            model="gemini-3.6-flash",
             temperature=0.1,
             max_output_tokens=8192,
+            per_call_timeout=25.0,
         )
 
         # ── Configure browser profile & session ──────────────────
@@ -392,6 +491,7 @@ async def run_agent(job_id: str, prompt: str) -> dict[str, Any]:
             register_new_step_callback=_on_step,
             max_actions_per_step=5,
             use_vision=True,
+            llm_timeout=120,
         )
 
         logger.info("▶️  Starting agent for job %s with prompt: %s", job_id, prompt[:100])
@@ -401,6 +501,7 @@ async def run_agent(job_id: str, prompt: str) -> dict[str, Any]:
             description=f"Agent initialized with prompt: {prompt[:200]}",
         )
 
+        screenshot_task = asyncio.create_task(_stream_screenshots())
         result = await agent.run()
 
         # ── Extract result data from AgentHistoryList ────────────
@@ -437,6 +538,14 @@ async def run_agent(job_id: str, prompt: str) -> dict[str, Any]:
         raise
 
     finally:
+        # Stop background telemetry streamer before closing browser
+        stop_stream.set()
+        if screenshot_task is not None:
+            screenshot_task.cancel()
+            try:
+                await screenshot_task
+            except (asyncio.CancelledError, Exception):
+                pass
         # Strictly disconnect/close browser session so remote Browserless
         # sessions never leak or consume free-tier quota.
         if browser_session is not None:
