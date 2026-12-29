@@ -1,12 +1,12 @@
 # ═══════════════════════════════════════════════════════════════
 # ActionPilot AI — Render Blueprint (Free Tier Ready)
 # ═══════════════════════════════════════════════════════════════
-# Deploys the Node.js API Gateway on Render's free Web Service tier.
+# Deploys both the Node.js API Gateway and Python Agent Worker on
+# Render's free Web Service tier (no credit card required).
 # Pair with:
-#   - Vercel (frontend — already deployed)
+#   - Vercel (frontend — https://actionpilot-ai-seven.vercel.app)
 #   - Neon Free (PostgreSQL → DATABASE_URL)
 #   - Aiven Free Valkey (Redis → REDIS_URL, no command limit)
-#   - Koyeb Free Web Service (agent-worker — separate free quota!)
 #   - Browserless.io Free (BROWSER_WS_ENDPOINT)
 
 services:
@@ -37,3 +37,35 @@ services:
         value: "actionpilot:hitl:"
       - key: TELEMETRY_CHANNEL_PREFIX
         value: "agent-telemetry:"
+
+  - type: web
+    name: actionpilot-agent-worker
+    runtime: docker
+    plan: free
+    rootDir: agent-worker
+    dockerfilePath: Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: "8000"
+      - key: REDIS_URL
+        sync: false
+      - key: BROWSER_WS_ENDPOINT
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: WEBHOOK_URL
+        value: https://actionpilot-api-backend.onrender.com/api/webhooks/logs
+      - key: WEBHOOK_SECRET
+        fromService:
+          type: web
+          name: actionpilot-api-backend
+          envVarKey: WEBHOOK_SECRET
+      - key: BULLMQ_QUEUE_NAME
+        value: actionpilot_jobs
+      - key: REDIS_HITL_CHANNEL_PREFIX
+        value: "actionpilot:hitl:"
+      - key: HITL_TIMEOUT_SECONDS
+        value: "300"
+      - key: BROWSER_HEADLESS
+        value: "true"
