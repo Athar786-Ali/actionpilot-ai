@@ -42,8 +42,10 @@ RUN npm ci --omit=dev
 COPY --from=builder /app/node_modules/.prisma ./node_modules/.prisma
 COPY --from=builder /app/node_modules/@prisma ./node_modules/@prisma
 
-# Copy compiled JS from builder
+# Copy compiled JS and startup helper
 COPY --from=builder /app/dist ./dist/
+COPY start.sh ./start.sh
+RUN chmod +x ./start.sh
 
 # Default environment (overridden by Railway / docker-compose)
 ENV NODE_ENV=production

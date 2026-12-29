@@ -16,7 +16,7 @@ services:
     plan: free
     rootDir: api-backend
     dockerfilePath: Dockerfile
-    dockerCommand: sh -c "npx --yes prisma@6.19.3 db push --skip-generate && node dist/index.js"
+    dockerCommand: sh ./start.sh
     healthCheckPath: /health
     envVars:
       - key: NODE_ENV
