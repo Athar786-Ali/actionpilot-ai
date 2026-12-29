@@ -34,9 +34,11 @@ for _secret_name in ("GEMINI_API_KEY", "REDIS_URL", "BROWSER_WS_ENDPOINT"):
 
 
 def mask_secret_url(url: str) -> str:
-    """Redact passwords and query tokens from URLs before logging."""
+    """Redact passwords and query tokens from URLs (or bare tokens) before logging."""
     if not url:
         return ""
+    if "://" not in url:
+        return "***"
     try:
         parsed = urlparse(url)
         netloc = parsed.netloc
@@ -136,6 +138,16 @@ class Settings(BaseSettings):
     def _normalize_empty_strings(cls, v: str | None) -> str:
         """Normalize None/whitespace-only optional env vars to empty string."""
         return (v or "").strip()
+
+    @field_validator("browser_ws_endpoint", mode="after")
+    @classmethod
+    def _normalize_browser_ws_endpoint(cls, v: str) -> str:
+        """Accept either a full ws(s)/http(s) CDP URL or a bare Browserless token."""
+        if not v:
+            return ""
+        if v.startswith(("ws://", "wss://", "http://", "https://")):
+            return v
+        return f"wss://production-sfo.browserless.io?token={v}"
 
     @property
     def redis_url(self) -> str:
