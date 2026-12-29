@@ -8,6 +8,7 @@ Supports up to 5 Gemini API keys for multi-key failover rotation.
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
@@ -18,6 +19,18 @@ from pydantic_settings import BaseSettings
 # ── Load .env from project root ──────────────────────────────────
 _env_path = Path(__file__).resolve().parent.parent / ".env"
 load_dotenv(dotenv_path=_env_path)
+
+# ── Load Render Secret Files (/etc/secrets/<KEY>) if env var unset ──
+_render_secrets_dir = Path("/etc/secrets")
+for _secret_name in ("GEMINI_API_KEY", "REDIS_URL", "BROWSER_WS_ENDPOINT"):
+    if not os.environ.get(_secret_name, "").strip():
+        _secret_file = _render_secrets_dir / _secret_name
+        if _secret_file.is_file():
+            _val = _secret_file.read_text(encoding="utf-8").strip()
+            if _val.startswith(f"{_secret_name}="):
+                _val = _val.split("=", 1)[1].strip()
+            if _val:
+                os.environ[_secret_name] = _val
 
 
 def mask_secret_url(url: str) -> str:
