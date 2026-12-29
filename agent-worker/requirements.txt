@@ -2,19 +2,19 @@
 # ActionPilot AI — Agent Worker Dependencies
 # ──────────────────────────────────────────────
 
-# Core Agent Framework
-browser-use>=0.2.0
+# Core Agent Framework (pinned to 0.13.8 — code is incompatible with 1.0)
+browser-use==0.13.8
 playwright>=1.49.0
 langchain-openai>=0.3.0
 langchain-core>=0.3.0
 
-# Queue & Messaging
-bullmq>=1.5.0
-redis>=5.2.0
+# Queue & Messaging (pinned to versions verified locally)
+bullmq==3.0.4
+redis==7.4.1
 
 # HTTP & Validation
 requests>=2.32.0
-pydantic>=2.10.0
+pydantic>=2.10.0,<3.0.0
 pydantic-settings>=2.7.0
 
 # Environment
