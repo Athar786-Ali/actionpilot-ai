@@ -12,10 +12,14 @@ Usage:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
 import signal
 import sys
+import threading
 import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from bullmq import Worker
@@ -28,6 +32,46 @@ logger = logging.getLogger("actionpilot.main")
 
 # ── Global shutdown flag ─────────────────────────────────────────
 _shutdown_event = asyncio.Event()
+
+
+class _HealthHandler(BaseHTTPRequestHandler):
+    """Minimal healthcheck server for free Web Service hosts (Render/Koyeb)."""
+
+    def do_GET(self) -> None:  # noqa: N802
+        if self.path in ("/", "/health"):
+            body = json.dumps(
+                {"status": "ok", "service": "actionpilot-agent-worker"}
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def log_message(self, format: str, *args: Any) -> None:
+        # Silence noisy healthcheck probe logs
+        return
+
+
+def _start_health_server_if_needed() -> ThreadingHTTPServer | None:
+    """Start HTTP healthcheck server only when PORT is set (e.g. Render/Koyeb)."""
+    raw_port = os.environ.get("PORT", "").strip()
+    if not raw_port:
+        return None
+    try:
+        port = int(raw_port)
+    except ValueError:
+        logger.warning("⚠️ Ignoring invalid PORT value: %s", raw_port)
+        return None
+
+    server = ThreadingHTTPServer(("0.0.0.0", port), _HealthHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    logger.info("🩺 Healthcheck server listening on http://0.0.0.0:%d/health", port)
+    return server
 
 
 async def process_job(job: Any, token: str | None = None) -> Any:
@@ -121,6 +165,9 @@ async def start_worker() -> None:
         },
     )
 
+    # Optional HTTP health server for free Web Service platforms (Render/Koyeb)
+    health_server = _start_health_server_if_needed()
+
     logger.info("🟢 Worker started, waiting for jobs...")
 
     # ── Wait for shutdown signal ─────────────────────────────────
@@ -129,6 +176,9 @@ async def start_worker() -> None:
     # ── Graceful shutdown ────────────────────────────────────────
     logger.info("📴 Shutting down worker...")
     await worker.close()
+    if health_server is not None:
+        health_server.shutdown()
+        health_server.server_close()
     logger.info("✅ Worker shut down cleanly")
 
 

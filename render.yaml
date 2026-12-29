@@ -1,0 +1,39 @@
+# ═══════════════════════════════════════════════════════════════
+# ActionPilot AI — Render Blueprint (Free Tier Ready)
+# ═══════════════════════════════════════════════════════════════
+# Deploys the Node.js API Gateway on Render's free Web Service tier.
+# Pair with:
+#   - Vercel (frontend — already deployed)
+#   - Neon Free (PostgreSQL → DATABASE_URL)
+#   - Aiven Free Valkey (Redis → REDIS_URL, no command limit)
+#   - Koyeb Free Web Service (agent-worker — separate free quota!)
+#   - Browserless.io Free (BROWSER_WS_ENDPOINT)
+
+services:
+  - type: web
+    name: actionpilot-api-backend
+    runtime: docker
+    plan: free
+    rootDir: api-backend
+    dockerfilePath: Dockerfile
+    dockerCommand: sh -c "npx --yes prisma@6.19.3 db push --skip-generate && node dist/index.js"
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "3000"
+      - key: FRONTEND_URL
+        value: https://actionpilot-ai-seven.vercel.app
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: WEBHOOK_SECRET
+        generateValue: true
+      - key: BULLMQ_QUEUE_NAME
+        value: actionpilot_jobs
+      - key: REDIS_HITL_CHANNEL_PREFIX
+        value: "actionpilot:hitl:"
+      - key: TELEMETRY_CHANNEL_PREFIX
+        value: "agent-telemetry:"
