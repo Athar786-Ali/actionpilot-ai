@@ -503,8 +503,18 @@ async def run_agent(job_id: str, prompt: str) -> dict[str, Any]:
             description=f"Agent initialized with prompt: {prompt[:200]}",
         )
 
+        max_steps = max(1, int(os.environ.get("AGENT_MAX_STEPS", "15")))
+        job_timeout = max(30, int(os.environ.get("AGENT_JOB_TIMEOUT_SECONDS", "180")))
         screenshot_task = asyncio.create_task(_stream_screenshots())
-        result = await agent.run()
+        try:
+            result = await asyncio.wait_for(
+                agent.run(max_steps=max_steps),
+                timeout=job_timeout,
+            )
+        except asyncio.TimeoutError:
+            raise TimeoutError(
+                f"Agent exceeded maximum runtime of {job_timeout}s (max_steps={max_steps})"
+            )
 
         # ── Extract result data from AgentHistoryList ────────────
         result_data: dict[str, Any] = {
