@@ -282,91 +282,154 @@ export default function Home() {
   // ── Auth state (cookie-based master password) ─────────────────
   const [isAuthenticated, setIsAuthenticated] = useState(false);
 
-  // ── State ─────────────────────────────────────────────────────
+  // ── State (multi-task FIFO queue) ─────────────────────────────
   const [prompt, setPrompt] = useState('');
   const [launching, setLaunching] = useState(false);
-  const [activeJob, setActiveJob] = useState<Job | null>(null);
-  const [logs, setLogs] = useState<AuditLog[]>([]);
+  const [jobs, setJobs] = useState<Job[]>([]);
+  const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
+  const [queueNotice, setQueueNotice] = useState('');
   const [showHITL, setShowHITL] = useState(false);
   const [error, setError] = useState('');
 
   const logsEndRef = useRef<HTMLDivElement>(null);
-  const pollingRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const jobsRef = useRef<Job[]>([]);
+  const STORAGE_KEY = 'ap_jobs_history';
+  const MAX_STORED_JOBS = 10;
 
   useEffect(() => {
-    // Check for existing auth cookie on mount
+    jobsRef.current = jobs;
+  }, [jobs]);
+
+  const activeJob = jobs.find((j) => j.id === selectedJobId) ?? jobs[0] ?? null;
+  const logs = activeJob?.auditLogs || [];
+  const hasRunningOrPendingJob = jobs.some(
+    (j) =>
+      j.status === 'PENDING' ||
+      j.status === 'RUNNING' ||
+      j.status === 'PAUSED_FOR_HITL'
+  );
+
+  // Compute 1-based queue position for PENDING jobs (oldest first = FIFO)
+  const pendingIdsInOrder = jobs
+    .filter((j) => j.status === 'PENDING')
+    .slice()
+    .sort(
+      (a, b) =>
+        new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
+    )
+    .map((j) => j.id);
+
+  // Restore saved jobs from localStorage + auth cookie on mount
+  useEffect(() => {
     if (Cookies.get('ap_auth') === '1') {
       setIsAuthenticated(true);
     }
+    try {
+      const raw = window.localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Job[];
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          setJobs(parsed.slice(0, MAX_STORED_JOBS));
+          setSelectedJobId(parsed[0].id);
+        }
+      }
+    } catch {
+      // Ignore malformed storage data
+    }
   }, []);
+
+  // Persist recent jobs to localStorage so refreshes don't hide running tasks
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify(jobs.slice(0, MAX_STORED_JOBS))
+      );
+    } catch {
+      // Ignore storage quota issues
+    }
+  }, [jobs]);
 
   // ── Auto-scroll logs ──────────────────────────────────────────
   useEffect(() => {
     logsEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [logs]);
+  }, [logs.length, selectedJobId]);
 
-  // ── Polling logic ─────────────────────────────────────────────
-  const startPolling = useCallback((jobId: string) => {
-    if (pollingRef.current) clearInterval(pollingRef.current);
+  // ── Poll ALL active/pending jobs in parallel ──────────────────
+  const refreshActiveJobs = useCallback(async () => {
+    const activeIds = jobsRef.current
+      .filter(
+        (j) =>
+          j.status === 'PENDING' ||
+          j.status === 'RUNNING' ||
+          j.status === 'PAUSED_FOR_HITL'
+      )
+      .map((j) => j.id);
 
-    const poll = async () => {
-      try {
-        const res = await getJob(jobId);
-        if (!res.success || !res.data) return;
+    if (activeIds.length === 0) return;
 
-        const job = res.data;
-        setActiveJob(job);
-        setLogs(job.auditLogs || []);
-
-        // Trigger HITL modal
-        if (job.status === 'PAUSED_FOR_HITL') {
-          setShowHITL(true);
-        } else {
-          setShowHITL(false);
+    await Promise.all(
+      activeIds.map(async (jobId) => {
+        try {
+          const res = await getJob(jobId);
+          if (!res.success || !res.data) return;
+          setJobs((prev) =>
+            prev.map((j) => (j.id === jobId ? res.data! : j))
+          );
+        } catch {
+          // Silently retry on transient network errors
         }
-
-        // Stop polling on terminal states
-        if (job.status === 'COMPLETED' || job.status === 'FAILED') {
-          if (pollingRef.current) {
-            clearInterval(pollingRef.current);
-            pollingRef.current = null;
-          }
-        }
-      } catch {
-        // Silently retry on network errors
-      }
-    };
-
-    // Immediate first poll
-    poll();
-    pollingRef.current = setInterval(poll, 2000);
+      })
+    );
   }, []);
 
-  // ── Cleanup on unmount ────────────────────────────────────────
   useEffect(() => {
-    return () => {
-      if (pollingRef.current) clearInterval(pollingRef.current);
-    };
-  }, []);
+    if (!hasRunningOrPendingJob) return;
+    refreshActiveJobs();
+    const timer = setInterval(refreshActiveJobs, 2500);
+    return () => clearInterval(timer);
+  }, [hasRunningOrPendingJob, refreshActiveJobs]);
+
+  // Keep HITL modal synced with whichever active job requires human input
+  const hitlJob =
+    jobs.find((j) => j.status === 'PAUSED_FOR_HITL') ?? null;
+
+  useEffect(() => {
+    setShowHITL(Boolean(hitlJob));
+  }, [hitlJob]);
 
   // ── Auth gate (MUST be after all hooks) ───────────────────────
   if (!isAuthenticated) {
     return <LockScreen onUnlock={() => setIsAuthenticated(true)} />;
   }
 
-  // ── Launch agent ──────────────────────────────────────────────
+  // ── Launch agent (never overrides existing running task!) ─────
   const handleLaunch = async () => {
     if (!prompt.trim()) return;
+    const wasBusy = hasRunningOrPendingJob;
     setLaunching(true);
     setError('');
-    setLogs([]);
-    setActiveJob(null);
+    setQueueNotice('');
 
     try {
       const res = await createJob(prompt.trim());
       if (res.success && res.data) {
-        setActiveJob(res.data);
-        startPolling(res.data.id);
+        const createdJob = res.data;
+        setJobs((prev) =>
+          [createdJob, ...prev.filter((j) => j.id !== createdJob.id)].slice(
+            0,
+            MAX_STORED_JOBS
+          )
+        );
+        // Only auto-switch view when no other task is currently running/waiting;
+        // otherwise keep watching the active task and show the new one in queue.
+        if (!wasBusy) {
+          setSelectedJobId(createdJob.id);
+        } else {
+          setQueueNotice(
+            'Added to queue! Current task finishes first, then this one runs automatically.'
+          );
+        }
         setPrompt('');
       } else {
         setError(res.error || 'Failed to create job');
@@ -376,6 +439,23 @@ export default function Home() {
     } finally {
       setLaunching(false);
     }
+  };
+
+  const handleClearFinished = () => {
+    setJobs((prev) => {
+      const kept = prev.filter(
+        (j) =>
+          j.status === 'PENDING' ||
+          j.status === 'RUNNING' ||
+          j.status === 'PAUSED_FOR_HITL'
+      );
+      if (kept.length > 0 && !kept.some((j) => j.id === selectedJobId)) {
+        setSelectedJobId(kept[0].id);
+      } else if (kept.length === 0) {
+        setSelectedJobId(null);
+      }
+      return kept;
+    });
   };
 
   // ── Terminal status helpers ───────────────────────────────────
@@ -518,9 +598,30 @@ export default function Home() {
                 ) : (
                   <Rocket className="w-4 h-4" />
                 )}
-                {launching ? 'Launching...' : 'Launch Agent'}
+                {launching
+                  ? 'Launching...'
+                  : hasRunningOrPendingJob
+                    ? 'Add to Queue'
+                    : 'Launch Agent'}
               </button>
             </div>
+
+            {queueNotice && (
+              <div className="mt-3 flex items-center justify-between gap-2 text-xs text-cyan-300 bg-cyan-500/10 border border-cyan-500/25 rounded-lg px-3 py-2">
+                <span className="flex items-center gap-2">
+                  <Clock className="w-3.5 h-3.5 shrink-0" />
+                  {queueNotice}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setQueueNotice('')}
+                  className="text-cyan-400/70 hover:text-cyan-200"
+                  aria-label="Dismiss notice"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
 
             {error && (
               <div className="mt-3 flex items-center gap-2 text-sm text-red-400 bg-red-400/10 border border-red-400/20 rounded-lg px-3 py-2">
@@ -530,6 +631,86 @@ export default function Home() {
             )}
           </div>
         </section>
+
+        {/* ═══════════════════════════════════════════════════════
+            TASK QUEUE SWITCHER (FIFO — prevents overwriting view)
+        ═══════════════════════════════════════════════════════ */}
+        {jobs.length > 0 && (
+          <section className="mb-4">
+            <div className="glass rounded-2xl px-4 py-3 flex flex-col gap-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-mono uppercase tracking-wider text-zinc-400">
+                  Task Queue ({jobs.length}) · Sequential FIFO
+                </span>
+                {jobs.some(
+                  (j) => j.status === 'COMPLETED' || j.status === 'FAILED'
+                ) && (
+                  <button
+                    type="button"
+                    onClick={handleClearFinished}
+                    className="text-[11px] text-zinc-500 hover:text-zinc-300 transition-colors"
+                  >
+                    Clear finished
+                  </button>
+                )}
+              </div>
+              <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                {jobs.map((job) => {
+                  const selected = activeJob?.id === job.id;
+                  const queuePos = pendingIdsInOrder.indexOf(job.id);
+                  const statusLabel =
+                    job.status === 'RUNNING'
+                      ? 'Running'
+                      : job.status === 'PAUSED_FOR_HITL'
+                        ? 'HITL'
+                        : job.status === 'PENDING'
+                          ? queuePos >= 0
+                            ? `Queued #${queuePos + 1}`
+                            : 'Queued'
+                          : job.status === 'COMPLETED'
+                            ? 'Done'
+                            : 'Failed';
+                  const dotColor =
+                    job.status === 'RUNNING'
+                      ? 'bg-blue-400'
+                      : job.status === 'PAUSED_FOR_HITL'
+                        ? 'bg-orange-400'
+                        : job.status === 'PENDING'
+                          ? 'bg-yellow-400'
+                          : job.status === 'COMPLETED'
+                            ? 'bg-emerald-400'
+                            : 'bg-red-400';
+
+                  return (
+                    <button
+                      key={job.id}
+                      type="button"
+                      onClick={() => setSelectedJobId(job.id)}
+                      className={`shrink-0 flex items-center gap-2 px-3 py-1.5 rounded-xl border text-left transition-all max-w-[240px] ${
+                        selected
+                          ? 'bg-indigo-500/15 border-indigo-400/60 text-white'
+                          : 'bg-zinc-900/50 border-zinc-800 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200'
+                      }`}
+                    >
+                      <span
+                        className={`w-2 h-2 rounded-full shrink-0 ${dotColor} ${
+                          job.status === 'RUNNING' ||
+                          job.status === 'PAUSED_FOR_HITL'
+                            ? 'animate-pulse'
+                            : ''
+                        }`}
+                      />
+                      <span className="truncate text-xs">{job.prompt}</span>
+                      <span className="shrink-0 text-[10px] font-mono text-zinc-500">
+                        {statusLabel}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </section>
+        )}
 
         {/* ═══════════════════════════════════════════════════════
             LIVE EXECUTION CONSOLE
@@ -806,9 +987,8 @@ export default function Home() {
               <div className="mt-4 text-center">
                 <button
                   onClick={() => {
-                    setActiveJob(null);
-                    setLogs([]);
                     setError('');
+                    window.scrollTo({ top: 0, behavior: 'smooth' });
                   }}
                   className="inline-flex items-center gap-2 px-5 py-2 text-sm text-zinc-400 hover:text-white border border-zinc-800 hover:border-zinc-600 rounded-xl transition-all duration-200 hover:bg-zinc-800/50"
                 >
@@ -823,7 +1003,7 @@ export default function Home() {
         {/* ── Footer ──────────────────────────────────────────── */}
         <footer className="mt-16 pb-8 text-center">
           <p className="text-xs text-zinc-700">
-            ActionPilot AI · Built with browser-use + Gemini 3.6 Flash
+            ActionPilot AI · Built with browser-use + Gemini AI
           </p>
         </footer>
       </div>
@@ -833,7 +1013,7 @@ export default function Home() {
       ═══════════════════════════════════════════════════════ */}
       <HITLModal
         isOpen={showHITL}
-        jobId={activeJob?.id || ''}
+        jobId={hitlJob?.id || activeJob?.id || ''}
         onClose={() => setShowHITL(false)}
       />
     </div>
