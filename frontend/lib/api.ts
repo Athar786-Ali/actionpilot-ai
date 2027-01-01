@@ -40,3 +40,12 @@ export async function submitOtp(
     body: JSON.stringify({ otp }),
   });
 }
+
+/** POST /api/jobs/:id/cancel — Stop a running or queued job */
+export async function cancelJob(
+  jobId: string
+): Promise<ApiResponse<{ message: string; status: string }>> {
+  return request<{ message: string; status: string }>(`/jobs/${jobId}/cancel`, {
+    method: 'POST',
+  });
+}

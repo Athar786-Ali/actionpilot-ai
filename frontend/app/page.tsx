@@ -20,8 +20,9 @@ import {
   Globe,
   Lock,
   X,
+  Square,
 } from 'lucide-react';
-import { createJob, getJob, submitOtp } from '@/lib/api';
+import { createJob, getJob, submitOtp, cancelJob } from '@/lib/api';
 import type { Job, AuditLog, JobStatus } from '@/lib/types';
 import LockScreen from './components/LockScreen';
 import LiveFeed from './components/LiveFeed';
@@ -285,6 +286,7 @@ export default function Home() {
   // ── State (multi-task FIFO queue) ─────────────────────────────
   const [prompt, setPrompt] = useState('');
   const [launching, setLaunching] = useState(false);
+  const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [jobs, setJobs] = useState<Job[]>([]);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [queueNotice, setQueueNotice] = useState('');
@@ -456,6 +458,44 @@ export default function Home() {
       }
       return kept;
     });
+  };
+
+  const handleStopJob = async (jobId: string) => {
+    setCancellingId(jobId);
+    setError('');
+    try {
+      const res = await cancelJob(jobId);
+      if (res.success) {
+        setJobs((prev) =>
+          prev.map((j) =>
+            j.id === jobId
+              ? {
+                  ...j,
+                  status: 'FAILED',
+                  resultData: { error: 'Cancelled by user', cancelled: true },
+                }
+              : j
+          )
+        );
+        // Pull final audit logs (includes JOB_CANCELLED)
+        refreshActiveJobs();
+        getJob(jobId)
+          .then((fresh) => {
+            if (fresh.success && fresh.data) {
+              setJobs((prev) =>
+                prev.map((j) => (j.id === jobId ? fresh.data! : j))
+              );
+            }
+          })
+          .catch(() => {});
+      } else {
+        setError(res.error || 'Could not stop the task');
+      }
+    } catch {
+      setError('Failed to send stop signal to backend.');
+    } finally {
+      setCancellingId(null);
+    }
   };
 
   // ── Terminal status helpers ───────────────────────────────────
@@ -738,9 +778,28 @@ export default function Home() {
 
                 <div className="flex items-center gap-3">
                   {isActive && (
-                    <span className="text-[10px] font-mono text-zinc-600 uppercase tracking-wider">
-                      Polling every 2s
-                    </span>
+                    <>
+                      <span className="hidden sm:inline text-[10px] font-mono text-zinc-600 uppercase tracking-wider">
+                        Polling every 2.5s
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleStopJob(activeJob.id)}
+                        disabled={cancellingId === activeJob.id}
+                        className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold text-red-300 bg-red-500/15 border border-red-500/35 hover:bg-red-500/25 disabled:opacity-50 transition-colors"
+                      >
+                        {cancellingId === activeJob.id ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <Square className="w-3 h-3 fill-current" />
+                        )}
+                        {cancellingId === activeJob.id
+                          ? 'Stopping...'
+                          : activeJob.status === 'PENDING'
+                            ? 'Cancel'
+                            : 'Stop Task'}
+                      </button>
+                    </>
                   )}
                   <StatusBadge status={activeJob.status} />
                 </div>

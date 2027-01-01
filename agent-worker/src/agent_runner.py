@@ -23,6 +23,7 @@ import base64
 import gc
 import logging
 import os
+import threading
 import time
 import traceback
 from typing import Any, TypeVar, overload
@@ -47,6 +48,14 @@ from .webhook_client import WebhookClient
 logger = logging.getLogger("actionpilot.agent")
 
 T = TypeVar("T")
+
+CANCEL_SENTINEL = "__ACTIONPILOT_CANCEL__"
+
+
+class JobCancelledError(Exception):
+    """Raised when a user cancels/stops a running job."""
+
+    pass
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -310,6 +319,9 @@ async def run_agent(job_id: str, prompt: str) -> dict[str, Any]:
                 wait_for_human_input,
                 job_id,
             )
+            if otp == CANCEL_SENTINEL:
+                logger.info("🛑 HITL: Job %s cancelled while waiting for OTP", job_id)
+                raise JobCancelledError(f"Job {job_id} cancelled by user")
             logger.info("✅ HITL: Received OTP for job %s, resuming agent", job_id)
 
             # 3. Notify the API that we're resuming
@@ -411,7 +423,63 @@ async def run_agent(job_id: str, prompt: str) -> dict[str, Any]:
     # ── Execute the Agent (guarantee full cleanup on exit/failure) ──
     browser_session: BrowserSession | None = None
     screenshot_task: asyncio.Task[None] | None = None
+    agent_task: asyncio.Task[Any] | None = None
+    agent_ref: Agent | None = None
     stop_stream = asyncio.Event()
+    cancel_requested = threading.Event()
+    cancel_stop_thread = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def _trigger_cancel() -> None:
+        if agent_ref is not None:
+            try:
+                agent_ref.stop()
+            except Exception:
+                pass
+        if agent_task is not None and not agent_task.done():
+            agent_task.cancel()
+
+    def _listen_for_cancel() -> None:
+        """Dedicated Redis Pub/Sub listener for user-initiated stop requests."""
+        cancel_channel = f"actionpilot:cancel:{job_id}"
+        cancel_redis = None
+        pubsub = None
+        try:
+            cancel_redis = redis.Redis.from_url(
+                settings.redis_url,
+                decode_responses=True,
+                socket_timeout=2.0,
+            )
+            pubsub = cancel_redis.pubsub()
+            pubsub.subscribe(cancel_channel)
+            logger.info("🛑 Cancel listener subscribed to '%s'", cancel_channel)
+            while not cancel_stop_thread.is_set():
+                try:
+                    msg = pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
+                except Exception:
+                    continue
+                if msg and msg.get("type") == "message":
+                    logger.info("🛑 Cancel signal received for job %s!", job_id)
+                    cancel_requested.set()
+                    loop.call_soon_threadsafe(_trigger_cancel)
+                    break
+        except Exception as cancel_err:
+            logger.debug("⚠️ Cancel listener error for %s: %s", job_id, cancel_err)
+        finally:
+            if pubsub is not None:
+                try:
+                    pubsub.unsubscribe(cancel_channel)
+                    pubsub.close()
+                except Exception:
+                    pass
+            if cancel_redis is not None:
+                try:
+                    cancel_redis.close()
+                except Exception:
+                    pass
+
+    cancel_thread = threading.Thread(target=_listen_for_cancel, daemon=True)
+    cancel_thread.start()
 
     async def _stream_screenshots() -> None:
         """Continuously publish remote browser frames so Live Feed works even while LLM retries."""
@@ -501,6 +569,10 @@ async def run_agent(job_id: str, prompt: str) -> dict[str, Any]:
             generate_gif=False,
             llm_timeout=120,
         )
+        agent_ref = agent
+
+        if cancel_requested.is_set():
+            raise JobCancelledError(f"Job {job_id} cancelled before start")
 
         logger.info("▶️  Starting agent for job %s with prompt: %s", job_id, prompt[:100])
         webhook.send_agent_action(
@@ -512,15 +584,22 @@ async def run_agent(job_id: str, prompt: str) -> dict[str, Any]:
         max_steps = max(1, int(os.environ.get("AGENT_MAX_STEPS", "15")))
         job_timeout = max(30, int(os.environ.get("AGENT_JOB_TIMEOUT_SECONDS", "180")))
         screenshot_task = asyncio.create_task(_stream_screenshots())
+        agent_task = asyncio.create_task(agent.run(max_steps=max_steps))
         try:
-            result = await asyncio.wait_for(
-                agent.run(max_steps=max_steps),
-                timeout=job_timeout,
-            )
+            result = await asyncio.wait_for(agent_task, timeout=job_timeout)
+        except asyncio.CancelledError:
+            if cancel_requested.is_set():
+                raise JobCancelledError(f"Job {job_id} cancelled by user")
+            raise
         except asyncio.TimeoutError:
+            if cancel_requested.is_set():
+                raise JobCancelledError(f"Job {job_id} cancelled by user")
             raise TimeoutError(
                 f"Agent exceeded maximum runtime of {job_timeout}s (max_steps={max_steps})"
             )
+
+        if cancel_requested.is_set():
+            raise JobCancelledError(f"Job {job_id} cancelled by user")
 
         # ── Extract result data from AgentHistoryList ────────────
         result_data: dict[str, Any] = {
@@ -546,7 +625,14 @@ async def run_agent(job_id: str, prompt: str) -> dict[str, Any]:
 
         return result_data
 
+    except JobCancelledError:
+        logger.info("🛑 Job %s stopped by user request", job_id)
+        raise
+
     except Exception as agent_err:
+        if cancel_requested.is_set():
+            logger.info("🛑 Job %s stopped by user request", job_id)
+            raise JobCancelledError(f"Job {job_id} cancelled by user") from agent_err
         logger.error(
             "❌ Agent execution failed for job %s: %s\n%s",
             job_id,
@@ -556,7 +642,8 @@ async def run_agent(job_id: str, prompt: str) -> dict[str, Any]:
         raise
 
     finally:
-        # Stop background telemetry streamer before closing browser
+        # Stop cancel listener thread and background telemetry streamer
+        cancel_stop_thread.set()
         stop_stream.set()
         if screenshot_task is not None:
             screenshot_task.cancel()

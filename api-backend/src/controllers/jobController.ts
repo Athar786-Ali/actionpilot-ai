@@ -211,3 +211,90 @@ export async function submitOtp(
     next(err);
   }
 }
+
+// ── POST /api/jobs/:id/cancel ───────────────────────────────────
+export async function cancelJob(
+  req: Request<{ id: string }>,
+  res: Response<ApiResponse<{ message: string; status: string }>>,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const { id } = req.params;
+
+    const job = await prisma.job.findUnique({ where: { id } });
+    if (!job) {
+      res.status(404).json({ success: false, error: 'Job not found' });
+      return;
+    }
+
+    if (job.status === 'COMPLETED' || job.status === 'FAILED') {
+      res.status(409).json({
+        success: false,
+        error: `Job already finished with status: ${job.status}`,
+      });
+      return;
+    }
+
+    const wasPausedForHitl = job.status === 'PAUSED_FOR_HITL';
+
+    // 1. Mark job as FAILED (cancelled) in Postgres immediately
+    await prisma.job.update({
+      where: { id },
+      data: {
+        status: 'FAILED',
+        resultData: { error: 'Cancelled by user', cancelled: true },
+      },
+    });
+
+    await prisma.auditLog.create({
+      data: {
+        jobId: id,
+        actionType: 'JOB_CANCELLED',
+        description: 'Task stopped by user request',
+      },
+    });
+
+    // 2. If still queued in BullMQ, remove it before the worker ever picks it up
+    try {
+      const queuedJob = await jobQueue.getJob(id);
+      if (queuedJob) {
+        const state = await queuedJob.getState();
+        if (state === 'waiting' || state === 'delayed' || state === 'prioritized') {
+          await queuedJob.remove();
+          console.log(`🗑️ Removed queued BullMQ job ${id} (${state})`);
+        }
+      }
+    } catch (queueErr) {
+      console.warn(`⚠️ Could not remove BullMQ job ${id}:`, queueErr);
+    }
+
+    // 3. Signal the running Python worker to stop immediately via Redis Pub/Sub
+    const cancelChannel = `actionpilot:cancel:${id}`;
+    await redisPublisher.publish(
+      cancelChannel,
+      JSON.stringify({ jobId: id, action: 'CANCEL', timestamp: new Date().toISOString() })
+    );
+
+    // 4. Also unblock HITL subscriber if the agent is waiting for OTP/CAPTCHA
+    if (wasPausedForHitl) {
+      const hitlChannel = `${env.REDIS_HITL_CHANNEL_PREFIX}${id}`;
+      await redisPublisher.publish(
+        hitlChannel,
+        JSON.stringify({
+          jobId: id,
+          otp: '__ACTIONPILOT_CANCEL__',
+          timestamp: new Date().toISOString(),
+        })
+      );
+    }
+
+    console.log(`🛑 Cancel signal published for job ${id}`);
+
+    res.status(200).json({
+      success: true,
+      data: { message: 'Stop signal sent to worker', status: 'FAILED' },
+    });
+  } catch (err) {
+    next(err);
+  }
+}

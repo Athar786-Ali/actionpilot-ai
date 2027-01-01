@@ -24,7 +24,7 @@ from typing import Any
 
 from bullmq import Worker
 
-from .agent_runner import run_agent
+from .agent_runner import JobCancelledError, run_agent
 from .config import mask_secret_url, settings
 from .webhook_client import WebhookClient
 
@@ -117,6 +117,12 @@ async def process_job(job: Any, token: str | None = None) -> Any:
 
         logger.info("✅ Job %s completed successfully", job_id)
         return result_data
+
+    except JobCancelledError:
+        # API gateway already marked this job as cancelled (FAILED);
+        # do NOT re-raise so BullMQ will NOT retry a user-stopped job.
+        logger.info("🛑 Job %s cancelled cleanly by user (no retry)", job_id)
+        return {"cancelled": True}
 
     except Exception as err:
         # ── Mark job as FAILED ───────────────────────────────────
