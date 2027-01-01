@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gc
 import logging
 import os
 import time
@@ -484,7 +485,7 @@ async def run_agent(job_id: str, prompt: str) -> dict[str, Any]:
             browser_profile=browser_profile,
         )
 
-        # ── Build the Agent ──────────────────────────────────────
+        # ── Build the Agent (tuned for 512MB RAM containers) ─────
         agent = Agent(
             task=prompt,
             llm=llm,
@@ -493,6 +494,11 @@ async def run_agent(job_id: str, prompt: str) -> dict[str, Any]:
             register_new_step_callback=_on_step,
             max_actions_per_step=5,
             use_vision=True,
+            vision_detail_level="low",
+            llm_screenshot_size=(1024, 640),
+            max_history_items=6,
+            max_clickable_elements_length=15000,
+            generate_gif=False,
             llm_timeout=120,
         )
 
@@ -577,3 +583,4 @@ async def run_agent(job_id: str, prompt: str) -> dict[str, Any]:
             telemetry_redis.close()
         except Exception:
             pass
+        gc.collect()
