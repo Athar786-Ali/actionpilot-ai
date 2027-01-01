@@ -37,6 +37,8 @@ services:
         value: "actionpilot:hitl:"
       - key: TELEMETRY_CHANNEL_PREFIX
         value: "agent-telemetry:"
+      - key: WORKER_HEALTH_URL
+        value: https://actionpilot-agent-worker.onrender.com/health
 
   - type: web
     name: actionpilot-agent-worker

@@ -18,6 +18,8 @@ const envSchema = z.object({
   WEBHOOK_SECRET: z.string().default('your-webhook-secret-key'),
   // Comma-separated list of allowed frontend origins for Express & Socket.IO CORS
   FRONTEND_URL: z.string().default('http://localhost:3000'),
+  // Optional URL to wake a sleeping free-tier worker Web Service when jobs are queued
+  WORKER_HEALTH_URL: z.string().optional().default(''),
 });
 
 const parsed = envSchema.safeParse(process.env);

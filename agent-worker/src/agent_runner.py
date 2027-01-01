@@ -53,8 +53,8 @@ T = TypeVar("T")
 # ═══════════════════════════════════════════════════════════════════
 
 DEFAULT_GEMINI_MODELS: tuple[str, ...] = (
-    "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
     "gemini-flash-lite-latest",
     "gemini-flash-latest",
     "gemini-3.6-flash",
@@ -419,6 +419,8 @@ async def run_agent(job_id: str, prompt: str) -> dict[str, Any]:
             try:
                 if (
                     browser_session is not None
+                    and not getattr(browser_session, "_reconnecting", False)
+                    and not getattr(browser_session, "_intentional_stop", False)
                     and getattr(browser_session, "_cdp_client_root", None) is not None
                     and getattr(browser_session, "agent_focus_target_id", None) is not None
                 ):
@@ -439,7 +441,7 @@ async def run_agent(job_id: str, prompt: str) -> dict[str, Any]:
                 logger.debug("📸 Background screenshot skipped: %s", stream_err)
 
             try:
-                await asyncio.wait_for(stop_stream.wait(), timeout=2.5)
+                await asyncio.wait_for(stop_stream.wait(), timeout=3.5)
             except asyncio.TimeoutError:
                 continue
 

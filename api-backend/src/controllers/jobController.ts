@@ -12,6 +12,31 @@ import type {
   HITLPubSubMessage,
 } from '../types';
 
+// ── Worker Auto-Wake Helper (for free-tier sleeping workers) ─────
+const WORKER_WAKE_THROTTLE_MS = 30_000;
+let lastWorkerWakeAt = 0;
+
+function wakeWorker(force = false): void {
+  const url = env.WORKER_HEALTH_URL.trim();
+  if (!url) return;
+
+  const now = Date.now();
+  if (!force && now - lastWorkerWakeAt < WORKER_WAKE_THROTTLE_MS) return;
+  lastWorkerWakeAt = now;
+
+  // Fire-and-forget wake-up GET (Render Free Web Service wakes on HTTP, not Redis)
+  fetch(url, {
+    method: 'GET',
+    signal: AbortSignal.timeout(60_000),
+  })
+    .then((resp) => {
+      console.log(`🔔 Worker wake-up ping → HTTP ${resp.status}`);
+    })
+    .catch((err: Error) => {
+      console.warn(`⚠️ Worker wake-up ping failed: ${err.message}`);
+    });
+}
+
 // ── Validation Schemas ──────────────────────────────────────────
 const createJobSchema = z.object({
   prompt: z.string().min(1, 'Prompt is required').max(4096, 'Prompt too long'),
@@ -50,6 +75,9 @@ export async function createJob(
       { jobId: job.id, prompt: job.prompt },
       { jobId: job.id }
     );
+
+    // 3. Wake the worker Web Service immediately if it spun down on a free tier
+    wakeWorker(true);
 
     console.log(`🚀 Job ${job.id} created and enqueued`);
 
@@ -90,6 +118,11 @@ export async function getJobById(
     if (!job) {
       res.status(404).json({ success: false, error: 'Job not found' });
       return;
+    }
+
+    // If a job is still waiting to be picked up, keep nudging the worker awake (throttled)
+    if (job.status === 'PENDING') {
+      wakeWorker(false);
     }
 
     res.status(200).json({
